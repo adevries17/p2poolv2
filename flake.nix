@@ -9,11 +9,16 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
   };
 
   outputs =
     {
       self,
+      advisory-db,
       nixpkgs,
       flake-utils,
       rust-overlay,
@@ -34,13 +39,10 @@
         # Native build inputs: tools needed at build time (pkg-config propagates
         # CFLAGS/LDFLAGS for the libraries below)
         nativeBuildInputs = with pkgs; [
+          pkgs.cacert
           pkg-config
+          pkgs.rustPlatform.bindgenHook
         ];
-
-        # libclang is needed by bindgen (used by librocksdb-sys) to generate
-        # FFI bindings.  bindgen does not respect LD_LIBRARY_PATH, so we set
-        # LIBCLANG_PATH explicitly in the shellHook.
-        libclang = pkgs.llvmPackages.libclang;
 
         # Build inputs: shared libraries the workspace links against
         buildInputs = with pkgs; [
@@ -57,19 +59,19 @@
 
         unfilteredRoot = ./.;
         src = nixpkgs.lib.fileset.toSource {
-            root = unfilteredRoot;
-            fileset = nixpkgs.lib.fileset.unions [
-                # craneLib.filterCargoSources only keeps .rs and .toml files by default.
-                (craneLib.fileset.commonCargoSources unfilteredRoot)
-                # Include .dat genesis files so include_bytes! can find them at build time.
-                (nixpkgs.lib.fileset.maybeMissing ./p2poolv2_lib/src/shares/genesis)
-                # Include api server static files
-                (nixpkgs.lib.fileset.maybeMissing ./p2poolv2_api/static)
-            ];
-        };
+          root = unfilteredRoot;
+          fileset = nixpkgs.lib.fileset.unions [
+            # craneLib.filterCargoSources only keeps .rs and .toml files by default.
+            (craneLib.fileset.commonCargoSources unfilteredRoot)
+            # Include api server static files
+            (nixpkgs.lib.fileset.maybeMissing ./p2poolv2_api/static)
 
-        # Version from the root Cargo.toml, shared by every package.
-        workspaceVersion = (craneLib.crateNameFromCargoToml { inherit src; }).version;
+            # include testing and clippy fixtures
+            (nixpkgs.lib.fileset.fileFilter (
+              file: file.hasExt "dat" || file.hasExt "txt" || file.hasExt "json" || file.hasExt "yml"
+            ) unfilteredRoot)
+          ];
+        };
 
         # Common args shared across all crane builds
         commonArgs = {
@@ -77,38 +79,35 @@
           strictDeps = true;
           buildInputs = buildInputs;
           nativeBuildInputs = nativeBuildInputs;
-          cargoLock = ./Cargo.lock;
-          # bindgen (used by librocksdb-sys) needs LIBCLANG_PATH to find
-          # libclang during the build, since it does not respect LD_LIBRARY_PATH.
-          env.LIBCLANG_PATH = "${libclang.lib}/lib";
+          pname = "p2poolv2";
         };
 
         # First build only dependencies (used as a shared cache by subsequent
         # builds).  Every binary links against this so the dependency tree is
         # built once.
-        depsOnly = craneLib.buildDepsOnly (commonArgs // { pname = "p2poolv2-deps"; });
+        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+        individualCrateArgs = commonArgs // {
+          inherit cargoArtifacts;
+          inherit (craneLib.crateNameFromCargoToml { inherit src; }) version;
+          doCheck = false;
+        };
 
         # Individual binary packages, each depending on the shared deps-only
         # build to avoid rebuilding the dependency tree.
         p2poolv2_node = craneLib.buildPackage (
-          commonArgs
+          individualCrateArgs
           // {
             pname = "p2poolv2_node";
-            cargoArtifacts = depsOnly;
             cargoExtraArgs = "-p p2poolv2_node";
-            version = workspaceVersion;
-            doCheck = false;
           }
         );
 
         p2poolv2_sim = craneLib.buildPackage (
-          commonArgs
+          individualCrateArgs
           // {
             pname = "p2poolv2_sim";
-            cargoArtifacts = depsOnly;
             cargoExtraArgs = "-p p2poolv2_sim --features sim";
-            version = workspaceVersion;
-            doCheck = false;
           }
         );
 
@@ -127,24 +126,56 @@
             pkgs.cargo-deny
           ];
         };
+
+        checks = {
+          inherit p2poolv2_node p2poolv2_sim;
+
+          p2poolv2-fmt = craneLib.cargoFmt (
+            commonArgs
+            // {
+              inherit src;
+            }
+          );
+          p2poolv2-doc = craneLib.cargoDoc (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoDocExtraArgs = "--all";
+            }
+          );
+          p2poolv2-clippy = craneLib.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "--workspace --all-targets --all-features -- -D warnings";
+            }
+          );
+          p2poolv2-nextest = craneLib.cargoNextest (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+            }
+          );
+          p2poolv2-deny = craneLib.cargoDeny (commonArgs // { inherit src; });
+          p2poolv2-audit = craneLib.cargoAudit (commonArgs // { inherit src advisory-db; });
+        };
+
         packages = {
+          inherit p2poolv2_node p2poolv2_sim;
+
           # Default package: the main node binary
           default = p2poolv2_node;
 
-          # Main node binary
-          p2poolv2_node = p2poolv2_node;
-
-          # No-PoW load-test simulation binary
-          p2poolv2_sim = p2poolv2_sim;
         };
 
         apps = {
-          # Run the p2poolv2 node
-          default = {
-            type = "app";
-            program = "${p2poolv2_node}/bin/p2poolv2";
+          p2poolv2_node = flake-utils.lib.mkApp {
+            drv = p2poolv2_node;
           };
-
+          p2poolv2_cli = {
+            type = "app";
+            program = "${p2poolv2_node}/bin/p2poolv2_cli";
+          };
         };
       }
     );
